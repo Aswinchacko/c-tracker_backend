@@ -82,17 +82,54 @@ try {
     $database = $client->selectDatabase($dbName);
     $collection = $database->selectCollection($collName);
     $usersCollection = $database->selectCollection($usersCollName);
+    $sessionsCollection = $database->selectCollection('sessions');
+
+    // Polyfill getallheaders if needed
+    if (!function_exists('getallheaders')) {
+        function getallheaders()
+        {
+            $headers = [];
+            foreach ($_SERVER as $name => $value) {
+                if (substr($name, 0, 5) == 'HTTP_') {
+                    $headers[str_replace(' ', '-', ucwords(strtolower(str_replace('_', ' ', substr($name, 5)))))] = $value;
+                }
+            }
+            return $headers;
+        }
+    }
 
     $method = $_SERVER['REQUEST_METHOD'];
     $action = $_GET['action'] ?? '';
 
-    // Route
+    // Helper: Generate Token
+    function generateToken()
+    {
+        return bin2hex(random_bytes(32));
+    }
+
+    // Helper: Verify Token
+    function verifyToken($headers, $sessionsCollection)
+    {
+        $authHeader = $headers['Authorization'] ?? $headers['authorization'] ?? '';
+        if (preg_match('/Bearer\s(\S+)/', $authHeader, $matches)) {
+            $token = $matches[1];
+            $session = $sessionsCollection->findOne(['token' => $token]);
+            if ($session && (!isset($session['expires_at']) || $session['expires_at'] > new MongoDB\BSON\UTCDateTime())) {
+                return $session['user_id']; // Return strictly trusted user ID
+            }
+        }
+        return false;
+    }
+
     // Route
     if ($method === 'GET' && $action === 'load') {
-        // Load user-specific board data
-        $userId = $_GET['userId'] ?? null;
+        // SECURE: Verify Token
+        $headers = getallheaders();
+        $userId = verifyToken($headers, $sessionsCollection);
+
         if (!$userId) {
-            echo json_encode(null);
+            http_response_code(401);
+            echo json_encode(['error' => 'Unauthorized']);
             exit;
         }
 
@@ -105,17 +142,24 @@ try {
             echo json_encode(null);
         }
     } elseif ($method === 'POST' && $action === 'save') {
-        // Save user-specific board data
+        // SECURE: Verify Token
+        $headers = getallheaders();
+        $userId = verifyToken($headers, $sessionsCollection);
+
+        if (!$userId) {
+            http_response_code(401);
+            echo json_encode(['error' => 'Unauthorized']);
+            exit;
+        }
+
         $input = json_decode(file_get_contents('php://input'), true);
         if ($input === null)
             throw new Exception("Invalid JSON received");
 
-        $userId = $input['userId'] ?? null;
         $boardData = $input['data'] ?? null;
-
-        if (!$userId || !$boardData) {
+        if (!$boardData) {
             http_response_code(400);
-            echo json_encode(['error' => 'UserId and Board Data required']);
+            echo json_encode(['error' => 'Board Data required']);
             exit;
         }
 
@@ -165,11 +209,20 @@ try {
 
         $user = $usersCollection->findOne(['email' => $input['email']]);
         if ($user && password_verify($input['password'], $user['password'])) {
-            // Success
+            // Generate Session
+            $token = generateToken();
+            $sessionsCollection->insertOne([
+                'token' => $token,
+                'user_id' => (string) $user['_id'],
+                'created_at' => new MongoDB\BSON\UTCDateTime(),
+                'expires_at' => new MongoDB\BSON\UTCDateTime((time() + 86400 * 7) * 1000) // 7 days
+            ]);
+
             echo json_encode([
                 'success' => true,
+                'token' => $token, // Send token to client
                 'user' => [
-                    'id' => (string) $user['_id'],
+                    'id' => (string) $user['_id'], // ID still useful for UI, but not trusted for auth
                     'name' => $user['name'],
                     'email' => $user['email']
                 ]
@@ -217,8 +270,18 @@ try {
             $userId = (string) $user['_id'];
         }
 
+        // Generate Session
+        $token = generateToken();
+        $sessionsCollection->insertOne([
+            'token' => $token,
+            'user_id' => $userId,
+            'created_at' => new MongoDB\BSON\UTCDateTime(),
+            'expires_at' => new MongoDB\BSON\UTCDateTime((time() + 86400 * 7) * 1000) // 7 days
+        ]);
+
         echo json_encode([
             'success' => true,
+            'token' => $token,
             'user' => [
                 'id' => $userId,
                 'name' => $name,
